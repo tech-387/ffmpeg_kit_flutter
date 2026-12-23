@@ -5,6 +5,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -148,6 +151,29 @@ public class FFmpegKitFlutterPlugin implements FlutterPlugin, ActivityAware, Met
             java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final AtomicBoolean globalCallbacksRegistered = new AtomicBoolean(false);
 
+    // The first use of FFmpegKitConfig loads FFmpegKit's native libraries (about 20 MB).
+    // Registering the global callbacks while the plugin attached did that on the main
+    // thread at every app start and caused ANRs on slow devices. The libraries now load
+    // on a background thread when the first method call arrives. Calls that arrive in
+    // the meantime wait, in order, and are then handled on the main thread as before.
+    // Call FFmpegKitConfig.init() from Dart to load them ahead of the first real use.
+    // These three fields are only used on the main thread.
+    private static boolean nativeLibrariesLoaded = false;
+    private static boolean nativeLibrariesLoading = false;
+    private static final List<PendingMethodCall> pendingMethodCalls = new ArrayList<>();
+
+    private static final class PendingMethodCall {
+        final FFmpegKitFlutterPlugin plugin;
+        final MethodCall call;
+        final Result result;
+
+        PendingMethodCall(final FFmpegKitFlutterPlugin plugin, final MethodCall call, final Result result) {
+            this.plugin = plugin;
+            this.call = call;
+            this.result = result;
+        }
+    }
+
     public FFmpegKitFlutterPlugin() {
         this.logsEnabled = new AtomicBoolean(false);
         this.statisticsEnabled = new AtomicBoolean(false);
@@ -162,27 +188,80 @@ public class FFmpegKitFlutterPlugin implements FlutterPlugin, ActivityAware, Met
             return;
         }
 
-        FFmpegKitConfig.enableFFmpegSessionCompleteCallback(FFmpegKitFlutterPlugin::broadcastSession);
-        FFmpegKitConfig.enableFFprobeSessionCompleteCallback(FFmpegKitFlutterPlugin::broadcastSession);
-        FFmpegKitConfig.enableMediaInformationSessionCompleteCallback(FFmpegKitFlutterPlugin::broadcastSession);
+        try {
+            FFmpegKitConfig.enableFFmpegSessionCompleteCallback(FFmpegKitFlutterPlugin::broadcastSession);
+            FFmpegKitConfig.enableFFprobeSessionCompleteCallback(FFmpegKitFlutterPlugin::broadcastSession);
+            FFmpegKitConfig.enableMediaInformationSessionCompleteCallback(FFmpegKitFlutterPlugin::broadcastSession);
 
-        FFmpegKitConfig.enableLogCallback(log -> {
-            for (FFmpegKitFlutterPlugin plugin : attachedPlugins) {
-                plugin.keepLog(log);
-                if (plugin.logsEnabled.get() && plugin.eventSink != null) {
-                    plugin.emitLog(log);
+            FFmpegKitConfig.enableLogCallback(log -> {
+                for (FFmpegKitFlutterPlugin plugin : attachedPlugins) {
+                    plugin.keepLog(log);
+                    if (plugin.logsEnabled.get() && plugin.eventSink != null) {
+                        plugin.emitLog(log);
+                    }
                 }
-            }
-        });
+            });
 
-        FFmpegKitConfig.enableStatisticsCallback(statistics -> {
-            for (FFmpegKitFlutterPlugin plugin : attachedPlugins) {
-                plugin.keepStatistics(statistics);
-                if (plugin.statisticsEnabled.get() && plugin.eventSink != null) {
-                    plugin.emitStatistics(statistics);
+            FFmpegKitConfig.enableStatisticsCallback(statistics -> {
+                for (FFmpegKitFlutterPlugin plugin : attachedPlugins) {
+                    plugin.keepStatistics(statistics);
+                    if (plugin.statisticsEnabled.get() && plugin.eventSink != null) {
+                        plugin.emitStatistics(statistics);
+                    }
                 }
+            });
+        } catch (Throwable t) {
+            // Let the next method call try again.
+            globalCallbacksRegistered.set(false);
+            throw t;
+        }
+    }
+
+    /**
+     * Loads the native libraries on a background thread, then handles the method
+     * calls that waited for them. Main thread only.
+     */
+    private static void loadNativeLibraries() {
+        if (nativeLibrariesLoading) {
+            return;
+        }
+        nativeLibrariesLoading = true;
+
+        new Thread(() -> {
+            final long start = SystemClock.elapsedRealtime();
+            Throwable failure = null;
+            try {
+                registerGlobalCallbacks();
+            } catch (Throwable t) {
+                failure = t;
             }
-        });
+            final long elapsed = SystemClock.elapsedRealtime() - start;
+            final Throwable loadFailure = failure;
+            new Handler(Looper.getMainLooper()).post(() -> onNativeLibrariesLoaded(loadFailure, elapsed));
+        }, "FFmpegKitLoader").start();
+    }
+
+    private static void onNativeLibrariesLoaded(@Nullable final Throwable failure, final long elapsed) {
+        nativeLibrariesLoading = false;
+        final List<PendingMethodCall> calls = new ArrayList<>(pendingMethodCalls);
+        pendingMethodCalls.clear();
+
+        if (failure != null) {
+            Log.e(LIBRARY_NAME, String.format("FFmpegKit native libraries failed to load after %d ms.", elapsed), failure);
+            for (PendingMethodCall pending : calls) {
+                pending.result.error("NATIVE_LIBRARIES_NOT_LOADED", failure.toString(), null);
+            }
+            return;
+        }
+
+        nativeLibrariesLoaded = true;
+        Log.d(LIBRARY_NAME, String.format("FFmpegKit native libraries loaded in %d ms, handling %d waiting calls.", elapsed, calls.size()));
+        for (PendingMethodCall pending : calls) {
+            // An engine that detached meanwhile has no one left to answer.
+            if (attachedPlugins.contains(pending.plugin)) {
+                pending.plugin.handleMethodCall(pending.call, pending.result);
+            }
+        }
     }
 
     private static void broadcastSession(final Session session) {
@@ -244,8 +323,8 @@ public class FFmpegKitFlutterPlugin implements FlutterPlugin, ActivityAware, Met
     }
 
     protected void init(final BinaryMessenger messenger, final Context context) {
-        registerGlobalCallbacks();
-
+        // The global callbacks are registered with the native libraries, on the first
+        // method call (see loadNativeLibraries), not here.
         if (methodChannel == null) {
             methodChannel = new MethodChannel(messenger, METHOD_CHANNEL);
             methodChannel.setMethodCallHandler(this);
@@ -302,6 +381,16 @@ public class FFmpegKitFlutterPlugin implements FlutterPlugin, ActivityAware, Met
 
     @Override
     public void onMethodCall(@NonNull MethodCall call, @NonNull Result result) {
+        if (nativeLibrariesLoaded) {
+            handleMethodCall(call, result);
+            return;
+        }
+
+        pendingMethodCalls.add(new PendingMethodCall(this, call, result));
+        loadNativeLibraries();
+    }
+
+    private void handleMethodCall(@NonNull MethodCall call, @NonNull Result result) {
         final Integer sessionId = call.argument(ARGUMENT_SESSION_ID);
         final Integer waitTimeout = call.argument(ARGUMENT_WAIT_TIMEOUT);
         final List<String> arguments = call.argument(ARGUMENT_ARGUMENTS);
